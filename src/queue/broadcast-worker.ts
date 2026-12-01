@@ -69,7 +69,12 @@ export class BroadcastEngine {
   lockChecker: LockChecker
   suppressionStore: SuppressionChecker
   fatigueManager: FatigueManager
-  consentStore?: ConsentimientoJit
+  /** (reparación 2026-11-17) OBLIGATORIO: sin registro de consentimiento (Ley 1581)
+   *  el engine NO se construye (fail-closed al arrancar) y ningún despacho se
+   *  ejecuta sin consentimiento previo vigente (SKIPPED_NO_CONSENT).
+   *  B2 (D-041): el tipo es ConsentimientoJit — acepta la tienda local O el
+   *  shim del dueño único (CrmPort, async fail-closed). */
+  consentStore: ConsentimientoJit
   throttler: Throttler
   /** Identidad única de este worker — queda registrada en campaign_items.claimed_by. */
   readonly workerId: string
@@ -84,7 +89,10 @@ export class BroadcastEngine {
     dispatcher: Dispatcher
     lockChecker: LockChecker
     suppressionStore?: SuppressionChecker
-    consentStore?: ConsentimientoJit
+    /** (reparación 2026-11-17) obligatorio — el constructor LANZA si falta
+     *  (fail-closed: no existe modo de operar sin verificación de consentimiento).
+     *  B2 (D-041): ConsentimientoJit acepta tienda local O shim del dueño único. */
+    consentStore: ConsentimientoJit
     throttlerOptions?: Partial<ThrottlerOptions>
     workerId?: string
     /** (hallazgo 9) activa el pacing durable por organización (default false
@@ -98,6 +106,9 @@ export class BroadcastEngine {
     this.db = options.db
     this.dispatcher = options.dispatcher
     this.lockChecker = options.lockChecker
+    if (!options.consentStore) {
+      throw new Error('CONSENT_STORE_REQUIRED: BroadcastEngine exige un ConsentStore (Ley 1581) — sin registro de consentimiento no se despacha (fail-closed)')
+    }
     this.consentStore = options.consentStore
     // El espejo local de supresión revoca consentimiento local solo si hay una
     // ConsentStore REAL (el shim del dueño único no es una tienda local — B2).
@@ -410,8 +421,11 @@ export class BroadcastEngine {
     // B2 (D-041): con el CrmPort la lectura es del dueño único (async y
     // fail-closed); con la tienda local el comportamiento es byte a byte el
     // de siempre (await sobre sync es inocuo).
+    // (reparación 2026-11-17) INCONDICIONAL: el consentStore es obligatorio en el
+    // constructor, así que el chequeo nunca se salta (antes era `if (this.consentStore && …)`
+    // y un engine sin store despachaba sin verificar consentimiento).
     try {
-      const consentido = this.consentStore ? await this.consentStore.hasActiveConsent(campaign.organizationId, phone) : true
+      const consentido = await this.consentStore.hasActiveConsent(campaign.organizationId, phone)
       if (!consentido) {
         const up = this.db.prepare(`
           UPDATE campaign_items
