@@ -6,6 +6,8 @@ import { transitionCampaignStatus } from './queue/campaign-lifecycle.ts'
 import { issueStudioSession, resolveStudioSession, RateLimiter, safeEqual, STUDIO_SESSION_COOKIE } from './security.ts'
 import { HttpCrmDaemonDispatcher } from './adapters/dispatcher.ts'
 import { Http2ALockChecker, StandaloneLockChecker } from './safety/lock-checker.ts'
+import { ConsentimientoPorCrmPort, CandadosPorCrmPort, SupresionPorCrmPort } from './crmport/capas-crm.ts'
+import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fabrica.ts'
 import { LocalSuppressionStore, Http2ASuppressionChecker, CompositeSuppressionChecker } from './safety/suppression.ts'
 import { ConsentStore } from './safety/consent-store.ts'
 import { renderCampaignStudioHtml } from './studio/campaign-studio-html.ts'
@@ -178,13 +180,27 @@ export function createBroadcastServer(options?: {
       ? new MetaCloudDispatcher()
       // (reparación integral) paridad de salvaguarda: el env explícito habilita el daemon
       : new HttpCrmDaemonDispatcher({ allowRealDispatch: process.env.ALLOW_REAL_DISPATCH === 'true' }))
-  const lockChecker = options?.lockChecker || (whatsPowerEnabled ? new Http2ALockChecker({ enabled: true }) : new StandaloneLockChecker())
-  const consentStore = new ConsentStore(db)
+  // B2 (D-041, Parte C): CRM_PORT_MODE=whatspower-crm → checks JIT y escrituras
+  // al dueño único. Default albra → los objetos de siempre (tests dependen de
+  // las opciones inyectadas, que conservan prioridad).
+  const modoCrmPort = modoCrmPortDeEntorno()
+  const crmPort = modoCrmPort === 'whatspower-crm' ? puertoCrmWhatsPowerDeEntorno() : undefined
+  const lockChecker =
+    options?.lockChecker ||
+    (crmPort ? new CandadosPorCrmPort(crmPort) : whatsPowerEnabled ? new Http2ALockChecker({ enabled: true }) : new StandaloneLockChecker())
+  // El ConsentStore LOCAL queda vivo en AMBOS modos: es el espejo de
+  // transición (E-8) y sostiene las vistas de compliance (export/erasure no
+  // tienen superficie CRM en B1). El engine recibe el shim del dueño cuando
+  // el puerto está activo.
+  const consentLocal = new ConsentStore(db)
+  const consentStore = crmPort ? new ConsentimientoPorCrmPort(crmPort) : consentLocal
   const suppressionStore =
     options?.suppressionStore ||
-    (whatsPowerEnabled
-      ? new CompositeSuppressionChecker(new LocalSuppressionStore(db, consentStore), new Http2ASuppressionChecker())
-      : new LocalSuppressionStore(db, consentStore))
+    (crmPort
+      ? new SupresionPorCrmPort(crmPort, new LocalSuppressionStore(db, new ConsentStore(db)))
+      : whatsPowerEnabled
+        ? new CompositeSuppressionChecker(new LocalSuppressionStore(db, consentLocal), new Http2ASuppressionChecker())
+        : new LocalSuppressionStore(db, consentLocal))
 
   const engine = new BroadcastEngine({
     db,
@@ -819,7 +835,8 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         return
       }
       const orgId = identity!.org ?? url.searchParams.get('org') ?? 'default'
-      const data = consentStore.exportContactData(orgId, phone)
+      // E-8 (transición): export sobre el espejo local; superficie CRM de erasure/export pendiente de B3/B4
+      const data = consentLocal.exportContactData(orgId, phone)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(data))
       return
@@ -833,7 +850,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         return
       }
       const orgId = identity!.org ?? url.searchParams.get('org') ?? 'default'
-      const result = consentStore.deleteContactData(orgId, phone, identity!.key)
+      const result = consentLocal.deleteContactData(orgId, phone, identity!.key)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(result))
       return
@@ -849,7 +866,21 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       try {
         const body = JSON.parse(rb.body)
         const orgId = identity!.org ?? body.organizationId ?? 'default'
-        const rec = consentStore.recordConsent({
+        // B2 (D-041): con el puerto, la decisión se escribe PRIMERO en el dueño
+        // único y el espejo local queda best-effort (jamás un «sí» que la dueña
+        // no conozca). En modo albra: exactamente el comportamiento de siempre.
+        if (crmPort) {
+          const r = await crmPort.fijarConsentimiento(orgId, body.contactPhone, body.consentido !== false, {
+            fuente: '2b/compliance',
+            nota: body.textShown || undefined,
+          })
+          if (!r.ok) {
+            res.writeHead(503, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'CRM_UNAVAILABLE', detail: r.error }))
+            return
+          }
+        }
+        const rec = consentLocal.recordConsent({
           organizationId: orgId,
           contactPhone: body.contactPhone,
           whoAuthorized: body.whoAuthorized,
@@ -859,7 +890,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
           authorizedAt: body.authorizedAt,
         })
         res.writeHead(201, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, consent: rec }))
+        res.end(JSON.stringify({ ok: true, consent: rec, ...(crmPort ? { crmSincronizado: true } : {}) }))
       } catch (err: any) {
         res.writeHead(400, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: err.message }))

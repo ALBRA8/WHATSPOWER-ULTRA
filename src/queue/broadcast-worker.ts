@@ -12,6 +12,14 @@ import { renderSpintax } from '../engine/spintax.ts'
 import { FatigueManager, LocalSuppressionStore } from '../safety/suppression.ts'
 import { ConsentStore } from '../safety/consent-store.ts'
 import { Throttler, type ThrottlerOptions } from './throttler.ts'
+
+/**
+ * B2 (D-041): el check JIT de consentimiento acepta la tienda local O el
+ * shim del dueño único (async fail-closed) — la forma mínima del contrato.
+ */
+export interface ConsentimientoJit {
+  hasActiveConsent(organizationId: string, contactPhone: string): boolean | Promise<boolean>
+}
 import { isDispatchableStatus, transitionCampaignStatus, resumeCooldownExpiredCampaigns } from './campaign-lifecycle.ts'
 
 export interface CreateCampaignOptions {
@@ -61,7 +69,7 @@ export class BroadcastEngine {
   lockChecker: LockChecker
   suppressionStore: SuppressionChecker
   fatigueManager: FatigueManager
-  consentStore?: ConsentStore
+  consentStore?: ConsentimientoJit
   throttler: Throttler
   /** Identidad única de este worker — queda registrada en campaign_items.claimed_by. */
   readonly workerId: string
@@ -76,7 +84,7 @@ export class BroadcastEngine {
     dispatcher: Dispatcher
     lockChecker: LockChecker
     suppressionStore?: SuppressionChecker
-    consentStore?: ConsentStore
+    consentStore?: ConsentimientoJit
     throttlerOptions?: Partial<ThrottlerOptions>
     workerId?: string
     /** (hallazgo 9) activa el pacing durable por organización (default false
@@ -91,7 +99,11 @@ export class BroadcastEngine {
     this.dispatcher = options.dispatcher
     this.lockChecker = options.lockChecker
     this.consentStore = options.consentStore
-    this.suppressionStore = options.suppressionStore || new LocalSuppressionStore(this.db, this.consentStore)
+    // El espejo local de supresión revoca consentimiento local solo si hay una
+    // ConsentStore REAL (el shim del dueño único no es una tienda local — B2).
+    this.suppressionStore =
+      options.suppressionStore ||
+      new LocalSuppressionStore(this.db, this.consentStore instanceof ConsentStore ? this.consentStore : undefined)
     this.fatigueManager = new FatigueManager(this.db)
     this.throttler = new Throttler(options.throttlerOptions)
     this.workerId = options.workerId || `wrk_${randomUUID()}`
@@ -395,15 +407,31 @@ export class BroadcastEngine {
     }
 
     // D1.5. FASE 2: Comprobación Just-In-Time de Consentimiento Vigente (Ley 1581)
-    if (this.consentStore && !this.consentStore.hasActiveConsent(campaign.organizationId, phone)) {
+    // B2 (D-041): con el CrmPort la lectura es del dueño único (async y
+    // fail-closed); con la tienda local el comportamiento es byte a byte el
+    // de siempre (await sobre sync es inocuo).
+    try {
+      const consentido = this.consentStore ? await this.consentStore.hasActiveConsent(campaign.organizationId, phone) : true
+      if (!consentido) {
+        const up = this.db.prepare(`
+          UPDATE campaign_items
+          SET status = 'SKIPPED_NO_CONSENT', error_reason = 'Contacto sin consentimiento previo vigente (Ley 1581)'
+          WHERE id = ? AND status = 'DISPATCHING' AND claimed_by = ?
+        `).run(nextItem.id, this.workerId)
+        if (Number(up.changes) !== 1) return { processed: true, status: 'CLAIM_LOST', error: 'finalización tardía: el claim fue reconciliado por otro proceso (sin doble contabilización)' }
+        this.db.prepare('UPDATE campaigns SET skipped_count = skipped_count + 1 WHERE id = ?').run(campaignId)
+        return { processed: true, status: 'SKIPPED_NO_CONSENT' }
+      }
+    } catch (consentErr: any) {
+      // Fail-closed: el dueño del consentimiento no respondió → NUNCA despachar.
       const up = this.db.prepare(`
         UPDATE campaign_items
-        SET status = 'SKIPPED_NO_CONSENT', error_reason = 'Contacto sin consentimiento previo vigente (Ley 1581)'
+        SET status = 'SKIPPED_CONSENT_UNAVAILABLE', error_reason = ?
         WHERE id = ? AND status = 'DISPATCHING' AND claimed_by = ?
-      `).run(nextItem.id, this.workerId)
+      `).run(`Error consultando consentimiento (Fail-Closed): ${consentErr.message}`, nextItem.id, this.workerId)
       if (Number(up.changes) !== 1) return { processed: true, status: 'CLAIM_LOST', error: 'finalización tardía: el claim fue reconciliado por otro proceso (sin doble contabilización)' }
       this.db.prepare('UPDATE campaigns SET skipped_count = skipped_count + 1 WHERE id = ?').run(campaignId)
-      return { processed: true, status: 'SKIPPED_NO_CONSENT' }
+      return { processed: true, status: 'SKIPPED_CONSENT_UNAVAILABLE' }
     }
 
     // D2. FASE 2: Comprobación Just-In-Time de Locks (< 50 ms antes del despacho)

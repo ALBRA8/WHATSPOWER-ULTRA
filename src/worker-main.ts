@@ -32,6 +32,9 @@ import { HttpCrmDaemonDispatcher } from './adapters/dispatcher.ts'
 import { MetaCloudDispatcher } from './adapters/meta-cloud-dispatcher.ts'
 import { Http2ALockChecker, StandaloneLockChecker } from './safety/lock-checker.ts'
 import { LocalSuppressionStore, Http2ASuppressionChecker, CompositeSuppressionChecker } from './safety/suppression.ts'
+import { ConsentStore } from './safety/consent-store.ts'
+import { ConsentimientoPorCrmPort, CandadosPorCrmPort, SupresionPorCrmPort } from './crmport/capas-crm.ts'
+import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fabrica.ts'
 import { productionConfigProblems } from './security.ts'
 
 // Carga el .env del repo si existe (mismo patrón que Capa 2A/3).
@@ -62,13 +65,33 @@ const dispatcher = useMetaCloud
   ? new MetaCloudDispatcher()
   : new HttpCrmDaemonDispatcher({ allowRealDispatch: process.env.ALLOW_REAL_DISPATCH === 'true' })
 
+// B2 (D-041, Parte C): con CRM_PORT_MODE=whatspower-crm los checks JIT de
+// consentimiento/bajas/locks van al DUEÑO ÚNICO (CRM-WHATSPOWER) con caché
+// fail-closed ≤ 60 s. El default `albra` construye exactamente los objetos de
+// siempre — byte a byte el comportamiento histórico. El modo whatspower-crm
+// NO usa el puente 2A ni el interruptor standalone (E-2/H-04: prohibido para
+// campañas de origen CRM).
+const modoCrmPort = modoCrmPortDeEntorno()
+const crmPort = modoCrmPort === 'whatspower-crm' ? puertoCrmWhatsPowerDeEntorno() : undefined
+if (crmPort) console.log('[worker 2B · CrmPort] modo whatspower-crm: consentimiento, bajas y candados viven en el CRM-WHATSPOWER')
+
+const lockChecker = crmPort
+  ? new CandadosPorCrmPort(crmPort)
+  : whatsPowerEnabled ? new Http2ALockChecker({ enabled: true }) : new StandaloneLockChecker()
+const suppressionStore = crmPort
+  ? new SupresionPorCrmPort(crmPort, new LocalSuppressionStore(db, new ConsentStore(db)))
+  : whatsPowerEnabled
+    ? new CompositeSuppressionChecker(new LocalSuppressionStore(db), new Http2ASuppressionChecker())
+    : new LocalSuppressionStore(db)
+
 const engine = new BroadcastEngine({
   db,
   dispatcher,
-  lockChecker: whatsPowerEnabled ? new Http2ALockChecker({ enabled: true }) : new StandaloneLockChecker(),
-  suppressionStore: whatsPowerEnabled
-    ? new CompositeSuppressionChecker(new LocalSuppressionStore(db), new Http2ASuppressionChecker())
-    : new LocalSuppressionStore(db),
+  lockChecker,
+  suppressionStore,
+  // B2: el consentimiento JIT del dueño único (async fail-closed); en modo
+  // albra, la tienda local de siempre.
+  consentStore: crmPort ? new ConsentimientoPorCrmPort(crmPort) : undefined,
   // (hallazgo 9) pacing DURABLE por organización activo en el worker de
   // producción (WORKER_DISABLE_PACING=1 lo desactiva SOLO para laboratorio).
   durablePacing: process.env.WORKER_DISABLE_PACING !== '1',
