@@ -373,9 +373,10 @@ describe('DASHBOARD PARIDAD — chat (conversaciones reales)', () => {
       const data = await res.json()
       assert.equal(res.status, 200)
       assert.equal(data.contactCreated, true)
+      const ts2 = Date.now()
       const replay = await fetch(`${h.url}/api/audiences/webhook-message`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Org-Id': 'org_test', 'X-Timestamp': String(Date.now()), 'X-Signature-SHA256': signWebhookPayload(Date.now(), body, 'whmsg-secret-test-000000000000000000', 'org_test') },
+        headers: { 'Content-Type': 'application/json', 'X-Org-Id': 'org_test', 'X-Timestamp': String(ts2), 'X-Signature-SHA256': signWebhookPayload(ts2, body, 'whmsg-secret-test-000000000000000000', 'org_test') },
         body,
       })
       assert.equal(replay.status, 200)
