@@ -64,8 +64,11 @@ WHATSAPP_DAEMON_URL=http://localhost:3002
 INTERNAL_API_SECRET=<secreto-compartido-minimo-24-caracteres>  # generar valor propio; nunca reutilizar valores publicados
 AGENTIC_2A_URL=http://localhost:3003
 WHATSPOWER_ENABLED=true    # true para Suite Completa, false para Standalone con solo CRM
+WHATSPOWER_ORG_CREDENTIALS=<orgId>:<credencial-de-servicio>
 ALLOW_REAL_DISPATCH=false  # Salvaguarda física: false para simulación, true solo en producción autorizada
 ```
+
+**Credencial de WHATSPOWER:** `WHATSPOWER_ORG_CREDENTIALS` debe contener los mismos pares `orgId:credencial` que `ORG_SERVICE_CREDENTIALS` en WHATSPOWER. Genera una credencial aleatoria independiente por organización; no reutilices `INTERNAL_API_SECRET` ni `CRM_INTERNAL_CREDENTIALS`. Sin credencial coincidente, la consulta JIT de locks falla de forma segura y Ultra no despacha. Mantén `ALLOW_REAL_DISPATCH=false` durante las pruebas.
 
 ### 3. Ejecutar el Servidor y Campaign Studio
 ```bash
@@ -105,13 +108,11 @@ npm test
 ```
 Ejecuta la suite completa de pruebas unitarias, contratos, consentimiento Ley 1581, salvaguardas y modularidad plug-and-play.
 
-Pruebas E2E de integración (requieren la Capa 2A viva en `:3003` y el secreto interno en `.env`):
-```bash
-npm run test:e2e
-```
-Incluye las salvaguardas pre-piloto (6 checks: fail-closed, 401, UNCERTAIN_DISPATCH aislado, arranque limpio) y el circuito completo de bajas CRM → 2A → 2B con 0 envíos reales.
+`npm run test:e2e` actualmente invoca el mismo ejecutor de pruebas que `npm test`; no equivale por sí solo a una prueba E2E contra servicios vivos.
 
-Smoke contra servicios vivos (modo simulación, 0 envíos reales, limpieza propia):
+Para probar la conexión real Ultra → WHATSPOWER (puerto 3003), configura una organización de laboratorio dedicada: añade `org_smoke_ultra:<credencial-aleatoria>` tanto a `ORG_SERVICE_CREDENTIALS` de WHATSPOWER como a `WHATSPOWER_ORG_CREDENTIALS` de Ultra. No uses credenciales de producción. Mantén `ALLOW_REAL_DISPATCH=false` en ambos servicios.
+
+Smoke contra servicios vivos (requiere WHATSPOWER :3003 y Ultra :3004 en marcha; audiencia ficticia y limpieza de la campaña creada por la prueba):
 ```bash
 node scripts/smoke-live.mjs
 ```
