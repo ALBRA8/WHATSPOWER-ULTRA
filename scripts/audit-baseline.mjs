@@ -79,6 +79,24 @@ export function isDeliberatelySyntheticValue(val) {
   // 3. Estructuras de documentación oficiales y secuencias repetitivas evidentes
   if (v === ['AKIA', 'IOSFODNN7EXAMPLE'].join('')) return true
   if (v === ['-----BEGIN RSA', 'PRIVATE KEY'].join(' ') || v === ['-----BEGIN', 'PRIVATE KEY'].join(' ')) return true
+  // 3.b. Fixtures del lado principal (post-fork de fix/fase2-seguridad-ultra):
+  //      valores "clave:credencial" de .env de laboratorio con prefijos de
+  //      prueba UNÍVOCOS y corridas largas de ceros (estructura evidentemente
+  //      ficticia). El segmento credencial (tras el último ':') es lo que se
+  //      clasifica; el prefijo 'org_test:' de la clave NO autoriza por sí solo.
+  const credencial = v.includes(':') ? v.slice(v.lastIndexOf(':') + 1) : v
+  const FIXTURES_CREDENCIAL_PRINCIPAL = [
+    'dashboard-test-key-',
+    'whmsg-secret-test-',
+    'whmsg-secret-legacy-',
+    'ultra_pacing_guard_admin_key_',
+    'pacing_guard_webhook_secret_',
+    'pacing_guard_internal_secret_',
+    'internal-secret-',
+    'ecosystem_sso_secret_test_',
+  ]
+  if (FIXTURES_CREDENCIAL_PRINCIPAL.some((p) => credencial.startsWith(p))) return true
+  if (/0{12,}/.test(credencial)) return true
   // - JWT con payload de prueba estándar 'John Doe' (jwt.io)
   if (v.startsWith('eyJ') && v.includes('eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0')) return true
   if (

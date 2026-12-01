@@ -520,12 +520,14 @@ describe('SECRETS SCANNER: Validación Estricta de SHA Completo (40 chars) y Pru
   // -------------------------------------------------------------------------
   // AUDIT-01 a AUDIT-13: Auditoría integral directa e inversa del baseline
   // -------------------------------------------------------------------------
-  it('AUDIT-01: Auditoría directa real del baseline verifica que las 59 entradas son íntegras y válidas', () => {
+  it('AUDIT-01: Auditoría directa real del baseline verifica que TODAS las entradas son íntegras y válidas (59 originales de la rama + fixtures del lado principal documentados por el merge P5)', () => {
     const result = auditBaseline({ scanHistory: false, scanWorkingTree: false })
-    assert.strictEqual(result.total, 59)
+    const total = JSON.parse(readFileSync('scripts/security/secret-baseline.json', 'utf8')).length
+    assert.strictEqual(result.total, total, 'el informe cubre TODAS las entradas del baseline real')
+    assert.ok(result.total >= 59, 'conserva al menos las 59 entradas originales de la rama')
     assert.strictEqual(result.invalid.length, 0, 'No debe haber entradas INVALID en el baseline real')
     assert.strictEqual(result.duplicates.length, 0, 'No debe haber entradas duplicadas en el baseline')
-    assert.strictEqual(result.synthetic.length, 59, 'Todas las entradas de prueba deben estar identificadas como SYNTHETIC')
+    assert.strictEqual(result.synthetic.length, result.total, 'Todas las entradas de prueba deben estar identificadas como SYNTHETIC')
   })
 
   it('AUDIT-02: SHA inexistente en commit es detectado y clasificado como INVALID', () => {
