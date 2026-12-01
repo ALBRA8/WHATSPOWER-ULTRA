@@ -61,6 +61,7 @@ describe('kit M2 — bulk-consent (Ley 1581)', () => {
 
   it('revocación como tombstone auditable; fechas inválidas/futuras → null', () => {
     const tomb = revocationUpdate('c-1', '2026-11-19T08:00:00.000Z')
+    assert.ok(tomb)
     assert.equal(tomb.contactId, 'c-1')
     assert.equal(tomb.consentOrigin, 'revoked')
     assert.ok(tomb.evidence.includes('revokedAt=2026-11-19'))

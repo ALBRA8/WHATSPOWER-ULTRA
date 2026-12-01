@@ -20,7 +20,7 @@ describe('kit M6 — destructive-guard (smoke-live)', () => {
     const res = computeDeletableTargets({ runTag: undefined, targets, orgId })
     assert.deepEqual(res.deletable, [])
     assert.equal(res.skipped.length, targets.length)
-    assert.ok(res.skipped.every((s) => s.reason === 'no_run_tag_fail_closed'))
+    assert.ok(res.skipped.every((s: { reason: string }) => s.reason === 'no_run_tag_fail_closed'))
   })
 
   it('sin force: solo candidatos con el tag de la corrida', () => {
@@ -50,6 +50,6 @@ describe('kit M6 — destructive-guard (smoke-live)', () => {
   it('targets inválidos o nulos se reportan como skipped, no rompen', () => {
     const res = computeDeletableTargets({ runTag, targets: [null, { orgId }], orgId })
     assert.deepEqual(res.deletable, [])
-    assert.deepEqual(res.skipped.map((s) => s.reason), ['invalid_target', 'invalid_target'])
+    assert.deepEqual(res.skipped.map((s: { reason: string }) => s.reason), ['invalid_target', 'invalid_target'])
   })
 })

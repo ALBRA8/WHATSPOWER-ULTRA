@@ -9,6 +9,7 @@
     "forceConsistentCasingInFileNames": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
+    "allowJs": true,
     "types": ["node"]
   },
   "include": ["src/**/*", "tests/**/*", "scripts/**/*"]
