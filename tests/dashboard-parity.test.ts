@@ -200,15 +200,15 @@ describe('DASHBOARD PARIDAD — contactos', () => {
     const h = await startDashboardServer()
     try {
       await h.login()
-      const csv = 'phone,name\n3017543786,Johan Bravo\n573017543786,Johan Duplicado\n3001234567,Carlos Perez\ninvalido123,Descartado'
+      const csv = 'phone,name\n3000000001,Contacto Demo\n573000000001,Contacto Duplicado\n3001234567,Carlos Perez\ninvalido123,Descartado'
       const first = await api(h, '/api/contacts/import-csv', { method: 'POST', body: { csvContent: csv } })
       assert.equal(first.status, 200)
       assert.equal(first.data.inserted, 2)
       assert.equal(first.data.invalidCount, 1)
       assert.ok(first.data.validCount >= 2)
-      const list = await api(h, '/api/contacts?q=Johan')
+      const list = await api(h, '/api/contacts?q=Contacto')
       assert.equal(list.data.contacts.length, 1)
-      assert.equal(list.data.contacts[0].phone, '573017543786')
+      assert.equal(list.data.contacts[0].phone, '573000000001')
       const second = await api(h, '/api/contacts/import-csv', { method: 'POST', body: { csvContent: csv } })
       assert.equal(second.data.inserted, 0)
       assert.ok(second.data.skippedExisting >= 2)
@@ -373,9 +373,10 @@ describe('DASHBOARD PARIDAD — chat (conversaciones reales)', () => {
       const data = await res.json()
       assert.equal(res.status, 200)
       assert.equal(data.contactCreated, true)
+      const ts2 = Date.now()
       const replay = await fetch(`${h.url}/api/audiences/webhook-message`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Org-Id': 'org_test', 'X-Timestamp': String(Date.now()), 'X-Signature-SHA256': signWebhookPayload(Date.now(), body, 'whmsg-secret-test-000000000000000000', 'org_test') },
+        headers: { 'Content-Type': 'application/json', 'X-Org-Id': 'org_test', 'X-Timestamp': String(ts2), 'X-Signature-SHA256': signWebhookPayload(ts2, body, 'whmsg-secret-test-000000000000000000', 'org_test') },
         body,
       })
       assert.equal(replay.status, 200)
@@ -484,7 +485,7 @@ describe('DASHBOARD PARIDAD — integraciones (transporte real)', () => {
       assert.equal(ok.data.ok, true)
       assert.ok(ok.data.latencyMs >= 0)
       await new Promise<void>((r) => stub.close(() => r()))
-      const fail = await api(h, '/api/integrations/transport/test', { method: 'POST', body: { engine: 'daemon', daemonUrl: 'http://127.0.0.1:59999' } })
+      const fail = await api(h, '/api/integrations/transport/test', { method: 'POST', body: { engine: 'daemon', daemonUrl: `http://127.0.0.1:${stubPort}` } })
       assert.equal(fail.status, 200)
       assert.equal(fail.data.ok, false)
       assert.ok(fail.data.error)

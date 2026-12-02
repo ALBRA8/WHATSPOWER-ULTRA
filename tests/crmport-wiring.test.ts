@@ -48,6 +48,9 @@ test('T-WIRE-U01: default albra → CERO llamadas al CRM-WHATSPOWER (camino hist
       dispatcher: { dispatch: async () => ({ success: true, externalMessageId: 'x' }) } as never,
       lockChecker: { checkLock: async () => ({ available: true }) } as never,
       suppressionStore: new LocalSuppressionStore(db, new ConsentStore(db)),
+      // (fusión B2×repair) el consentStore es OBLIGATORIO en el engine; en el
+      // camino albra de este test, la tienda local de siempre.
+      consentStore: new ConsentStore(db),
     })
     const c = await campañaDe(engine, 'org_alpha', '573009998877')
     const inBusinessHours = new Date('2026-11-16T15:00:00Z')

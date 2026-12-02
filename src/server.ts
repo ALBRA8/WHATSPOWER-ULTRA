@@ -3,7 +3,8 @@ import { randomUUID, createHash } from 'node:crypto'
 import { createBroadcastDatabase, writeAudit } from './db.ts'
 import { BroadcastEngine } from './queue/broadcast-worker.ts'
 import { transitionCampaignStatus } from './queue/campaign-lifecycle.ts'
-import { issueStudioSession, resolveStudioSession, RateLimiter, safeEqual, STUDIO_SESSION_COOKIE } from './security.ts'
+import { issueStudioSession, resolveStudioSession, RateLimiter, safeEqual, resolveClientIp, trustProxyEnabled, STUDIO_SESSION_COOKIE } from './security.ts'
+import { verifyEcosystemToken, SingleUseJti } from './ecosystem-sso.ts'
 import { HttpCrmDaemonDispatcher } from './adapters/dispatcher.ts'
 import { Http2ALockChecker, StandaloneLockChecker } from './safety/lock-checker.ts'
 import { ConsentimientoPorCrmPort, CandadosPorCrmPort, SupresionPorCrmPort } from './crmport/capas-crm.ts'
@@ -11,6 +12,7 @@ import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fa
 import { LocalSuppressionStore, Http2ASuppressionChecker, CompositeSuppressionChecker } from './safety/suppression.ts'
 import { ConsentStore } from './safety/consent-store.ts'
 import { renderCampaignStudioHtml } from './studio/campaign-studio-html.ts'
+import { renderEcosystemErrorHtml, ecosystemErrorCopy } from './studio/ecosystem-error-html.ts'
 // (paridad dashboard 2026-11-15) UI completa + endpoints del dashboard de paridad.
 // Todo ADITIVO: las rutas y el esquema existentes del motor de broadcast no cambian.
 import { renderDashboardLoginHtml, renderDashboardAppHtml } from './studio/dashboard-html.ts'
@@ -236,6 +238,8 @@ export function createBroadcastServer(options?: {
   }
 
   const studioLoginAttempts = new Map<string, { count: number; resetAt: number }>()
+  // (ecosistema 2026-11-17) jti de enlaces SSO del CRM: un solo canje por enlace
+  const ecosystemJti = new SingleUseJti()
 
 const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
@@ -295,7 +299,9 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         return
       }
       // Throttle mínimo en memoria (10 intentos/min por IP): anti fuerza bruta
-      const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.socket.remoteAddress || 'local'
+      // (reparación 2026-11-17) IP del SOCKET salvo TRUST_PROXY=true (jamás
+      // x-forwarded-for crudo, falsificable por el cliente).
+      const ip = resolveClientIp(req, trustProxyEnabled())
       const nowMs = Date.now()
       const bucket = studioLoginAttempts.get(ip)
       if (!bucket || bucket.resetAt <= nowMs) studioLoginAttempts.set(ip, { count: 1, resetAt: nowMs + 60_000 })
@@ -319,7 +325,9 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         res.end(JSON.stringify({ error: 'Credencial administrativa inválida' }))
         return
       }
-      studioLoginAttempts.delete(ip)
+      // (reparación 2026-11-17) el contador NO se borra al acertar: los intentos
+      // se acumulan dentro de la ventana (60 s) para cerrar el bypass por fuerza
+      // bruta (aciertos intercalados entre fallos). El bucket expira solo.
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'Set-Cookie': issueStudioSession(matchIdx, adminKeys[matchIdx].key),
@@ -328,10 +336,17 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       return
     }
 
-    // 0.a. Login DEMO (sin registro): solo cuando DEMO_MODE=true en .env.
+    // 0.a. Login DEMO (sin registro): solo cuando DEMO_MODE=true en .env y
+    // FUERA de producción (reparación 2026-11-17: 403 SIEMPRE con
+    // NODE_ENV=production, aunque DEMO_MODE hubiese quedado activo en env).
     // Emite una sesión con la PRIMERA identidad de ADMIN_API_KEYS.
-    // En producción: DEMO_MODE debe estar ausente o false — el endpoint devuelve 403.
     if (req.method === 'POST' && url.pathname === '/studio/login-demo') {
+      if (process.env.NODE_ENV === 'production') {
+        console.warn('[Seguridad 2B ALERTA] Intento de login-demo en PRODUCCIÓN (bloqueado)')
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Forbidden: el login demo está prohibido en producción' }))
+        return
+      }
       const demoEnabled = String(process.env.DEMO_MODE || '').toLowerCase() === 'true'
       if (!demoEnabled || adminKeys.length === 0) {
         res.writeHead(403, { 'Content-Type': 'application/json' })
@@ -339,7 +354,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         return
       }
       // Throttle anti-abuso del demo (mismo bucket que login normal)
-      const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.socket.remoteAddress || 'local'
+      const ip = resolveClientIp(req, trustProxyEnabled())
       const nowMs = Date.now()
       const bucket = studioLoginAttempts.get(ip)
       if (!bucket || bucket.resetAt <= nowMs) studioLoginAttempts.set(ip, { count: 1, resetAt: nowMs + 60_000 })
@@ -348,7 +363,8 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         res.end(JSON.stringify({ error: 'Demasiados intentos. Inténtalo más tarde.' }))
         return
       }
-      studioLoginAttempts.delete(ip)
+      // (reparación 2026-11-17) sin delete(ip) al acertar: los intentos
+      // acumulan en la ventana aunque el demo conceda sesión (anti fuerza bruta).
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'Set-Cookie': issueStudioSession(0, adminKeys[0].key),
@@ -357,11 +373,86 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       return
     }
 
+    // 0.a-bis. Canje del ENLACE de ECOSISTEMA emitido por el CRM (2026-11-17):
+    // HMAC-SHA256 con TTL de 90 s y UN solo uso, emitido por el CRM SOLO a
+    // sesiones autenticadas (demo o real). NO es el login-demo anónimo (sus
+    // reglas quedan intactas); es el SSO consciente del dueño: funciona en
+    // producción SOLO si ECOSYSTEM_SSO_SECRET está configurado (fail-closed:
+    // sin el secreto la ruta NO existe → 404).
+    if (req.method === 'GET' && url.pathname === '/studio/login-ecosystem') {
+      if (process.env.NODE_ENV === 'production') {
+        const ip = resolveClientIp(req, trustProxyEnabled())
+        console.warn(`[Seguridad 2B ALERTA] Intento de login-ecosystem en PRODUCCIÓN (IP: ${ip})`)
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml({
+          title: 'Acceso Prohibido en Producción',
+          detail: 'El acceso directo SSO del ecosistema está estrictamente restringido a entornos de prueba/desarrollo y no se permite en producción.',
+        }))
+        return
+      }
+      const demoEnabled = String(process.env.DEMO_MODE || '').toLowerCase() === 'true'
+      if (!demoEnabled) {
+        const ip = resolveClientIp(req, trustProxyEnabled())
+        console.warn(`[Seguridad 2B ALERTA] Intento de login-ecosystem con DEMO_MODE inactivo (IP: ${ip})`)
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml({
+          title: 'Modo Demo No Habilitado',
+          detail: 'El acceso directo SSO del ecosistema requiere DEMO_MODE=true.',
+        }))
+        return
+      }
+      const ssoSecret = process.env.ECOSYSTEM_SSO_SECRET
+      if (!ssoSecret) {
+        // (2026-11-17 bis) fail-closed EXPLICADO: página HTML con el motivo y
+        // el enlace de vuelta al CRM — jamás un JSON crudo ni un body vacío.
+        const copy = ecosystemErrorCopy('ECOSYSTEM_SSO_SECRET no configurado (ruta deshabilitada)', false)
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml(copy))
+        return
+      }
+      const ip = resolveClientIp(req, trustProxyEnabled())
+      const nowMs = Date.now()
+      const bucket = studioLoginAttempts.get(ip)
+      if (!bucket || bucket.resetAt <= nowMs) studioLoginAttempts.set(ip, { count: 1, resetAt: nowMs + 60_000 })
+      else if (++bucket.count > 10) {
+        res.writeHead(429, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml({
+          title: 'Demasiados intentos',
+          detail: 'Se alcanzó el límite de canjes por minuto (protección anti-abuso). Espera un momento y vuelve a abrir la capa desde el botón Ecosistema del CRM.',
+        }))
+        return
+      }
+      const requestedOrg = url.searchParams.get('orgId') || undefined
+      const verdict = verifyEcosystemToken(String(url.searchParams.get('token') || ''), ssoSecret, Date.now(), requestedOrg)
+      if (!verdict.ok || !ecosystemJti.claim(verdict.payload.jti)) {
+        const jtiUsed = verdict.ok // verdict.ok=true aquí significa jti ya canjeado
+        console.warn(`[Seguridad 2B ALERTA] Canje ecosystem rechazado: ${verdict.ok ? 'jti ya utilizado' : verdict.reason} (IP: ${ip})`)
+        const copy = ecosystemErrorCopy(verdict.ok ? 'jti ya utilizado' : verdict.reason, jtiUsed)
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml(copy))
+        return
+      }
+      if (adminKeys.length === 0) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Service Unavailable: sin ADMIN_API_KEYS (fail-closed)' }))
+        return
+      }
+      res.writeHead(302, {
+        'Set-Cookie': issueStudioSession(0, adminKeys[0].key),
+        Location: '/',
+      })
+      res.end()
+      return
+    }
+
     // 0. UI del DASHBOARD de paridad (Fase 3): login dedicado + app completa.
     // El studio legado queda intacto en /studio (mismo HTML y comportamiento de antes).
     if (req.method === 'GET' && url.pathname === '/login') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-      res.end(renderDashboardLoginHtml())
+      // Misma regla que /studio/login-demo: el botón demo solo se ofrece cuando
+      // el backend lo concedería (DEMO_MODE=true y fuera de producción).
+      const demoEnabled = process.env.NODE_ENV !== 'production' && String(process.env.DEMO_MODE || '').toLowerCase() === 'true'
+      res.end(renderDashboardLoginHtml({ demoEnabled }))
       return
     }
     if (req.method === 'POST' && url.pathname === '/logout') {
@@ -962,7 +1053,12 @@ if (process.argv[1]?.includes('server.ts')) {
   // B2 (D-041): el servidor honra BROADCAST_DB_PATH igual que el worker —
   // server + worker comparten el MISMO archivo SQLite por diseño (la
   // desalineación previa dejaba el server fijo en db/broadcast.db).
-  const { server } = createBroadcastServer({ dbPath: process.env.BROADCAST_DB_PATH })
+  // (E2E autocontenido, repair 2026-11-17): ULTRA_DB_PATH / ULTRA_REPLAY_DB_PATH
+  // siguen siendo válidos como rutas alternativas de laboratorio.
+  const { server } = createBroadcastServer({
+    dbPath: process.env.BROADCAST_DB_PATH || process.env.ULTRA_DB_PATH || undefined,
+    replayDbPath: process.env.ULTRA_REPLAY_DB_PATH || undefined,
+  })
   server.listen(PORT, HOST, () => {
     console.log(`[Capa 2B] Servidor de Broadcast escuchando en http://${HOST}:${PORT}`)
   })

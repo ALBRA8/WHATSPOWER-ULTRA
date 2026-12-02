@@ -53,11 +53,27 @@ if (isProduction) {
   }
 }
 
+// (reparación 2026-11-17, FASE 1.D) Guard EXPLÍCITO de pacing: el throttling
+// anti-baneo es OBLIGATORIO en producción. WORKER_DISABLE_PACING=1|true aborta
+// el proceso con código 1 aunque el guard general hubiese sido omitido.
+// Sin pacing el número acaba bloqueado por Meta — es una puerta de protección
+// del canal, no una preferencia de rendimiento.
+const pacingDisabled = ['1', 'true'].includes(String(process.env.WORKER_DISABLE_PACING || '').trim().toLowerCase())
+if (isProduction && pacingDisabled) {
+  console.error('[worker 2B ✋] Arranque bloqueado: WORKER_DISABLE_PACING está prohibido en producción (el pacing anti-baneo protege el número)')
+  process.exit(1)
+}
+
 if (process.env.ALLOW_REAL_DISPATCH !== 'true') {
   console.warn('[worker 2B AVISO] ALLOW_REAL_DISPATCH != true: todo despacho quedará BLOQUEADO por la salvaguarda (fail-closed).')
 }
 
 const db = createBroadcastDatabase(process.env.BROADCAST_DB_PATH)
+
+// (reparación 2026-11-17) ConsentStore OBLIGATORIO en el worker: sin registro de
+// consentimiento (Ley 1581) el engine ni siquiera se construye y las bajas
+// procesadas aquí revocan el consentimiento en el store.
+const consentStore = new ConsentStore(db)
 
 const whatsPowerEnabled = process.env.WHATSPOWER_ENABLED !== 'false'
 const useMetaCloud = process.env.TRANSPORT_ENGINE === 'meta_cloud'
@@ -79,19 +95,21 @@ const lockChecker = crmPort
   ? new CandadosPorCrmPort(crmPort)
   : whatsPowerEnabled ? new Http2ALockChecker({ enabled: true }) : new StandaloneLockChecker()
 const suppressionStore = crmPort
-  ? new SupresionPorCrmPort(crmPort, new LocalSuppressionStore(db, new ConsentStore(db)))
+  ? new SupresionPorCrmPort(crmPort, new LocalSuppressionStore(db, consentStore))
   : whatsPowerEnabled
-    ? new CompositeSuppressionChecker(new LocalSuppressionStore(db), new Http2ASuppressionChecker())
-    : new LocalSuppressionStore(db)
+    ? new CompositeSuppressionChecker(new LocalSuppressionStore(db, consentStore), new Http2ASuppressionChecker())
+    : new LocalSuppressionStore(db, consentStore)
 
 const engine = new BroadcastEngine({
   db,
   dispatcher,
   lockChecker,
   suppressionStore,
-  // B2: el consentimiento JIT del dueño único (async fail-closed); en modo
-  // albra, la tienda local de siempre.
-  consentStore: crmPort ? new ConsentimientoPorCrmPort(crmPort) : undefined,
+  // (reparación 2026-11-17) OBLIGATORIO: el engine YA NO se construye sin
+  // registro de consentimiento. B2 (D-041): con el dueño único el check JIT
+  // es async fail-closed vía CrmPort; en modo albra, la tienda local de
+  // siempre (las bajas procesadas aquí revocan el consentimiento local).
+  consentStore: crmPort ? new ConsentimientoPorCrmPort(crmPort) : consentStore,
   // (hallazgo 9) pacing DURABLE por organización activo en el worker de
   // producción (WORKER_DISABLE_PACING=1 lo desactiva SOLO para laboratorio).
   durablePacing: process.env.WORKER_DISABLE_PACING !== '1',

@@ -152,3 +152,74 @@ test('T-PORT-U06: adaptador albra — paridad con las tiendas locales; acquire N
   assert.equal(l.ok, false)
   assert.equal(l.failClosed, true)
 })
+
+test('T-PORT-U07: baja por OTRA VÍA — el siguiente envío se bloquea SIN esperar el TTL (contactable:true jamás se cachea)', async () => {
+  const estado = { consentido: true, suprimido: false, contactable: true }
+  const crm = await levantarMockCrm({ organizationId: ORG, estadoContacto: estado })
+  try {
+    let ahora = 1_000_000
+    const puerto = new CrmWhatsPowerPort({
+      baseUrl: crm.url,
+      credencialPorOrg: () => 'k'.repeat(20),
+      cacheTtlMs: 30_000,
+      ahora: () => ahora,
+    })
+    const lecturas = () => crm.contar('GET', '/api/bot/consentimiento')
+    // 1. primera lectura: contactable → NO entra en caché
+    const primera = await puerto.consultarContacto(ORG, '573009998877')
+    assert.equal(primera.contactable, true)
+    const trasPrimera = lecturas()
+    await puerto.consultarContacto(ORG, '573009998877')
+    assert.equal(lecturas(), trasPrimera + 1, 'cada lectura autorizadora vuelve al dueño (sin caché)')
+    // 2. la baja llega al dueño POR OTRA VÍA (panel del CRM, otra integración):
+    //    el espejo del mock cambia SIN que 2B se entere por escritura propia.
+    estado.suprimido = true
+    estado.contactable = false
+    // 3. SIN avanzar el reloj (dentro del TTL nominal) y SIN invalidación manual:
+    //    la SIGUIENTE lectura ya ve la baja — el siguiente despacho JIT se bloquea.
+    const trasBaja = await puerto.consultarContacto(ORG, '573009998877')
+    assert.equal(trasBaja.suprimido, true, 'la baja por otra vía se ve SIN esperar el TTL')
+    assert.equal(trasBaja.contactable, false)
+    // 4. el estado BLOQUEADOR sí se cachea dentro del TTL (no se golpea al dueño)
+    const antesBloqueo = lecturas()
+    await puerto.consultarContacto(ORG, '573009998877')
+    assert.equal(lecturas(), antesBloqueo, 'el bloqueo se sirve de caché dentro del TTL (la caché solo retarda)')
+    // 5. vencido el TTL se re-consulta al dueño (una reactivación se ve en ≤ TTL)
+    ahora += 31_000
+    await puerto.consultarContacto(ORG, '573009998877')
+    assert.equal(lecturas(), antesBloqueo + 1, 'vencida la caché se re-consulta al dueño')
+  } finally { await crm.cerrar() }
+})
+
+test('T-PORT-U08: candados — locked:false jamás se cachea (un candado tomado en el dueño se ve sin TTL); locked:true sí', async () => {
+  const candados = new Map<string, { conversationId: string | null; locked: boolean; holder: string | null; leaseUntil: string | null }>()
+  const crm = await levantarMockCrm({ organizationId: ORG, candadosPorContacto: candados })
+  try {
+    let ahora = 1_000_000
+    const puerto = new CrmWhatsPowerPort({
+      baseUrl: crm.url,
+      credencialPorOrg: () => 'k'.repeat(20),
+      cacheTtlMs: 30_000,
+      ahora: () => ahora,
+    })
+    const lecturas = () => crm.contar('GET', '/api/bot/lock')
+    // hilo libre: NO se cachea — dos lecturas, dos GETs
+    await puerto.consultarCandadoPorContacto(ORG, '573009998877')
+    await puerto.consultarCandadoPorContacto(ORG, '573009998877')
+    assert.equal(lecturas(), 2, 'locked:false no se cachea: un candado ajeno nuevo se ve enseguida')
+    // 2A toma el hilo en el DUEÑO: visible SIN esperar TTL (check JIT D2 honesto)
+    candados.set('573009998877', { conversationId: 'cv_1', locked: true, holder: '2a-flujo', leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+    const trasLock = await puerto.consultarCandadoPorContacto(ORG, '573009998877')
+    assert.equal(trasLock.locked, true)
+    assert.equal(trasLock.holder, '2a-flujo')
+    // el candado ACTIVO sí se cachea dentro del TTL
+    const antes = lecturas()
+    const hit = await puerto.consultarCandadoPorContacto(ORG, '573009998877')
+    assert.equal(hit.locked, true)
+    assert.equal(lecturas(), antes, 'el candado activo se sirve de caché dentro del TTL (solo retarda el despacho)')
+    // vencido el TTL se re-consulta (una liberación se ve acotada por el TTL)
+    ahora += 31_000
+    await puerto.consultarCandadoPorContacto(ORG, '573009998877')
+    assert.equal(lecturas(), antes + 1)
+  } finally { await crm.cerrar() }
+})

@@ -15,7 +15,11 @@
  *  - Sesión: cookie HttpOnly del canje /studio/login; todo 401 → /login.
  */
 
-export function renderDashboardLoginHtml(): string {
+export function renderDashboardLoginHtml(opts?: { demoEnabled?: boolean }): string {
+  // El botón demo SOLO se ofrece cuando el backend lo permite (DEMO_MODE=true
+  // fuera de producción): la UI no debe ofrecer una entrada que el servidor
+  // rechazaría con 403. El llamador calcula la bandera server-side.
+  const demoEnabled = opts?.demoEnabled === true
   return `<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -77,10 +81,10 @@ export function renderDashboardLoginHtml(): string {
       <input type="password" id="secret" name="secret" autocomplete="current-password" placeholder="Clave ADMIN_API_KEYS de tu organización" required>
       <button class="btn" id="loginBtn" type="submit">Entrar</button>
     </form>
-    <button class="btn-demo" id="demoBtn" type="button" onclick="loginDemo()">🚀 Entrar sin registro (demo)</button>
+    ${demoEnabled ? '<button class="btn-demo" id="demoBtn" type="button" onclick="loginDemo()">🚀 Entrar sin registro (demo)</button>' : ''}
     <div class="msg" id="msg"></div>
     <div class="hint">El secreto se canjea <b>una vez</b> por una sesión HttpOnly de 1 hora; jamás se guarda en el navegador. Tras 10 intentos fallidos por minuto el acceso se bloquea temporalmente.</div>
-    <div class="demo-hint" id="demoHint">El modo demo usa una sesión temporal con la primera organización configurada. Desactívalo en producción (<code>DEMO_MODE=false</code>).</div>
+    ${demoEnabled ? '<div class="demo-hint" id="demoHint">El modo demo usa una sesión temporal con la primera organización configurada. Desactívalo en producción (<code>DEMO_MODE=false</code>).</div>' : ''}
   </div>
   <script>
     function toggleTheme() {
@@ -102,7 +106,8 @@ export function renderDashboardLoginHtml(): string {
         }
       } catch (e) {}
     })();
-    // === Login demo (sin registro) ===
+    // === Login demo (sin registro) — solo con demoEnabled (botón presente) ===
+    ${demoEnabled ? `
     function loginDemo() {
       var btn = document.getElementById('demoBtn');
       var msg = document.getElementById('msg');
@@ -126,6 +131,7 @@ export function renderDashboardLoginHtml(): string {
     }
     // Mostrar la pista demo al cargar (informativo)
     (function () { var h = document.getElementById('demoHint'); if (h) h.classList.add('visible'); })();
+    ` : ''}
     var params = new URLSearchParams(location.search);
     if (params.get('expired') === '1') {
       var m = document.getElementById('msg');
@@ -2035,6 +2041,12 @@ export function renderDashboardAppHtml(): string {
     var card = document.createElement('div'); card.className = 'card';
     card.innerHTML = '<div class="card-title"><span>Transporte de salida</span></div>' +
       '<div class="form-group"><label>Motor</label><select id="tEngine"><option value="daemon">Daemon WhatsApp del CRM (Baileys, localhost:3002)</option><option value="meta_cloud">Meta WhatsApp Cloud API (por organización)</option></select></div>' +
+      '<div id="baileysRiskWarning" style="display:flex;gap:8px;align-items:flex-start;margin:8px 0 14px;padding:10px 12px;border:1px solid #f0b429;background:rgba(240,180,41,0.12);border-radius:8px;">' +
+        '<span aria-hidden="true">⚠️</span>' +
+        '<p style="font-size:12px;color:var(--text);margin:0;">' +
+          '<strong>Aviso Importante:</strong> el canal Baileys es un canal <strong>NO oficial</strong> de WhatsApp. Su uso conlleva riesgo inherente de bloqueo o suspensión del número por parte de Meta. Se recomienda calentar líneas (envíos graduales con pacing) y usar números secundarios, nunca el número principal del negocio.' +
+        '</p>' +
+      '</div>' +
       '<div id="daemonFields">' +
         '<div class="form-group"><label>URL del daemon (ej. http://localhost:3002)</label><input id="tDaemonUrl" placeholder="http://localhost:3002"></div>' +
         '<div class="form-group"><label>Nuevo secreto del daemon (OPCIONAL — solo se guarda la máscara de los últimos 4; el real vive en INTERNAL_API_SECRET del entorno)</label><input id="tDaemonSecret" type="password" placeholder="sin cambios"></div>' +
