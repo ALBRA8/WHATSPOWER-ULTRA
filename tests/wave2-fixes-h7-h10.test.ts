@@ -9,8 +9,9 @@
  *       SIN doble contabilización (sent_count/failed_count/skipped_count y
  *       fatiga/pacing solo cambian si la fila REALMENTE transitó).
  *   H9  Pacing y cooldown se respetan EFECTIVAMENTE: PACING_DELAY durable por
- *       organización (multi-réplica/reinicio no lo evaden) + worker espera
- *       los intervalos (sleep inyectable, sin esperas reales).
+ *       organización (multi-réplica/reinicio no lo evaden) + el worker programa
+ *       las esperas de pacing FUERA del tick (reloj controlado, sin esperas
+ *       reales ni bloqueos entre organizaciones).
  *   H10 Reanudación AUTOMÁTICA de PAUSED_COOLDOWN con cooldown DURABLE vencido
  *       (pausas manuales y terminales intactas; sobrevive reinicios).
  */
@@ -250,72 +251,77 @@ describe('H9 — pacing y throttling efectivos (durables y sin evasión)', () =>
     assert.strictEqual(r2.status, 'SENT', 'sin durablePacing, dos despachos seguidos como antes (compatibilidad)')
   })
 
-  it('H9-05a: el WORKER espera el intervalo de pacing ENTRE despachos SENT (sleep inyectado, sin esperas reales)', async () => {
+  it('H9-05a: tras un SENT la campaña queda EN ESPERA de pacing FUERA del tick y completa en ticks siguientes (sin esperas reales)', async () => {
     const db = createBroadcastDatabase(':memory:')
     // minInterval ≥ 1.5 s: la granularidad por segundos de dispatched_at no puede tragárselo.
     const engine = makeEngine(db, { dispatch: async () => OK_DISPATCH }, { durablePacing: true, throttler: { minIntervalMs: 1500, maxIntervalMs: 1500, batchSize: 100, cooldownMs: 600_000 }, nowMs: () => clock })
     const campaignId = await startCampaignAsync(engine, 'org_h9w', 'Worker pacing', 'phone,name\n573000002501,A\n573000002502,B\n')
-    // Reloj controlado: cada sleep AVANZA el reloj (sin esperas reales).
+    // Reloj controlado: el MISMO reloj para el engine (pacing durable) y el worker (esperas).
     let clock = BUSINESS_HOUR.getTime()
-    const waits: number[] = []
     const worker = new PersistentBroadcastWorker({
       engine,
       tickIntervalMs: 250,
       itemsPerCampaignPerTick: 5,
       now: () => new Date(clock),
+      nowMs: () => clock,
       respectPacing: true,
-      sleep: async (ms: number) => { waits.push(ms); clock += ms },
     })
-    const summary = await worker.runOnce()
-    assert.strictEqual(summary.itemOutcomes['SENT'] ?? 0, 2, 'los 2 ítems se despacharon respetando el pacing')
-    assert.ok(waits.length >= 1, `esperas registradas: ${JSON.stringify(waits)}`)
-    assert.ok(waits.every((w) => w >= 1500), `cada espera inter-SENT ≥ minInterval (1500ms): ${JSON.stringify(waits)}`)
+    const tick1 = await worker.runOnce()
+    assert.strictEqual(tick1.itemOutcomes['SENT'] ?? 0, 1, '1 ítem por campaña y tick: tras el SENT la campaña entra en espera')
+    assert.strictEqual(tick1.pacingWaits, 1, 'la espera inter-SENT se PROGRAMA (fuera del tick)')
+    assert.ok(worker.pacingWaitMs(campaignId) >= 1500, `la espera registrada ≥ minInterval (1500ms): ${worker.pacingWaitMs(campaignId)}`)
+    clock += 2000
+    const tick2 = await worker.runOnce()
+    assert.strictEqual(tick2.itemOutcomes['SENT'] ?? 0, 1, 'vencida la espera, el segundo ítem se despacha')
+    assert.ok(engine.getItems(campaignId).every((i) => i.status === 'SENT'), 'ambos ítems terminaron SENT (pacing respetado, sin atascos)')
   })
 
-  it('H9-05b: el WORKER ATIENDE un PACING_DELAY durable (histórico de otra réplica): espera retryAfterMs y completa (sin esperas reales)', async () => {
+  it('H9-05b: el WORKER ATIENDE un PACING_DELAY durable como ESPERA programada fuera del tick (completa al vencer, sin esperas reales)', async () => {
     const db = createBroadcastDatabase(':memory:')
     const engine = makeEngine(db, { dispatch: async () => OK_DISPATCH }, { durablePacing: true, throttler: { minIntervalMs: 5000, maxIntervalMs: 5000, batchSize: 100, cooldownMs: 600_000 }, nowMs: () => clock })
     const campaignId = await startCampaignAsync(engine, 'org_h9w2', 'Pacing atendido', CSV_1)
-    // SENT "histórico" de OTRA réplica hace 1 s (según el reloj del engine):
+    // Reloj controlado: el MISMO reloj para el engine y el worker.
     let clock = BUSINESS_HOUR.getTime()
+    // SENT "histórico" de OTRA réplica hace 1 s (según el reloj del engine):
     const hist = await engine.createCampaign({ organizationId: 'org_h9w2', name: 'Histórica', templateSpintax: 'x', csvContent: CSV_1 })
     db.prepare("UPDATE campaign_items SET status='SENT', dispatched_at = ? WHERE campaign_id = ?").run(Math.floor((clock - 1000) / 1000), hist.id)
     db.prepare("UPDATE campaigns SET status='COMPLETED', sent_count=1 WHERE id = ?").run(hist.id)
 
-    const waits: number[] = []
     const worker = new PersistentBroadcastWorker({
       engine,
       tickIntervalMs: 250,
       itemsPerCampaignPerTick: 5,
       now: () => new Date(clock),
+      nowMs: () => clock,
       respectPacing: true,
-      sleep: async (ms: number) => { waits.push(ms); clock += ms },
     })
-    const summary = await worker.runOnce()
-    assert.strictEqual(summary.itemOutcomes['PACING_DELAY'] ?? 0, 1, 'el ítem pasó por PACING_DELAY (pacing durable de la org)')
-    assert.strictEqual(summary.itemOutcomes['SENT'] ?? 0, 1, 'tras esperar el retryAfterMs el despacho se completó')
-    assert.ok(waits.length >= 1, `esperas registradas: ${JSON.stringify(waits)}`)
-    assert.ok(waits.some((w) => w >= 3000), `la espera del PACING_DELAY (~4s restantes) ocurrió: ${JSON.stringify(waits)}`)
+    const tick1 = await worker.runOnce()
+    assert.strictEqual(tick1.itemOutcomes['PACING_DELAY'] ?? 0, 1, 'el ítem pasó por PACING_DELAY (pacing durable de la org)')
+    assert.strictEqual(tick1.itemOutcomes['SENT'] ?? 0, 0, 'el tick NO duerme: el despacho espera al siguiente tick')
+    const espera = worker.pacingWaitMs(campaignId)
+    assert.ok(espera >= 3000 && espera <= 5000, `la espera programada es el RESTO real (~4s), acotada al techo: ${espera}`)
     // el ítem NO quedó bloqueado en DISPATCHING (el claim se libera durante el pacing):
-    const item = engine.getItems(campaignId)[0]
-    assert.strictEqual(item.status, 'SENT', 'el ítem terminó SENT (nunca atascado en DISPATCHING)')
+    assert.strictEqual(engine.getItems(campaignId)[0].status, 'PENDING', 'el claim se liberó (jamás atascado en DISPATCHING)')
+    clock += 4500
+    const tick2 = await worker.runOnce()
+    assert.strictEqual(tick2.itemOutcomes['SENT'] ?? 0, 1, 'vencida la espera programada, el despacho se completa')
+    assert.strictEqual(engine.getItems(campaignId)[0].status, 'SENT', 'el ítem terminó SENT')
   })
 
   it('H9-06: sin respectPacing el worker conserva el comportamiento previo (compatibilidad)', async () => {
     const db = createBroadcastDatabase(':memory:')
     const engine = makeEngine(db, { dispatch: async () => OK_DISPATCH })
     const campaignId = await startCampaignAsync(engine, 'org_h9d', 'Worker sin pacing', 'phone,name\n573000002601,A\n573000002602,B\n')
-    const waits: number[] = []
     const worker = new PersistentBroadcastWorker({
       engine,
       tickIntervalMs: 250,
       itemsPerCampaignPerTick: 5,
       now: () => BUSINESS_HOUR,
-      sleep: async (ms: number) => { waits.push(ms) },
     })
     const summary = await worker.runOnce()
     assert.strictEqual(summary.itemOutcomes['SENT'] ?? 0, 2)
-    assert.strictEqual(waits.length, 0, 'sin respectPacing NO se espera entre ítems (comportamiento previo)')
+    assert.strictEqual(summary.pacingWaits, 0, 'sin respectPacing NO hay esperas de pacing (comportamiento previo)')
+    assert.strictEqual(worker.pacingWaitMs(campaignId), 0, 'sin respectPacing la campaña no queda en espera')
   })
 })
 
