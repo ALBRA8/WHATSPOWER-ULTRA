@@ -35,10 +35,22 @@ import { LocalSuppressionStore, Http2ASuppressionChecker, CompositeSuppressionCh
 import { ConsentStore } from './safety/consent-store.ts'
 import { ConsentimientoPorCrmPort, CandadosPorCrmPort, SupresionPorCrmPort } from './crmport/capas-crm.ts'
 import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fabrica.ts'
+import { verificarDespliegue } from './crmport/guarda.ts'
 import { productionConfigProblems } from './security.ts'
 
 // Carga el .env del repo si existe (mismo patrón que Capa 2A/3).
 try { process.loadEnvFile() } catch { /* sin .env: se usa el entorno del proceso */ }
+
+// GUARDA DE DESPLIEGUE / CRM_PORT_MODE (enmienda E-10): matriz de arranque
+// que falla rápido — una combinación inválida (DESPLEGUE × CRM_PORT_MODE ×
+// URL del dueño) NO arranca el worker. Sin DESPLIEGUE el comportamiento es
+// el histórico byte a byte. Va PRIMERO, antes de cualquier otro guard.
+try {
+  verificarDespliegue()
+} catch (err) {
+  console.error(`[worker 2B ✋] ${(err as Error).message}`)
+  process.exit(1)
+}
 
 const isProduction = process.env.NODE_ENV === 'production'
 
