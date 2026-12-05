@@ -55,6 +55,13 @@ export interface CrmWhatsPowerConfig {
   baseUrl: string
   /** orgId → llave de bot del CRM (D-035: `BOT_API_KEY_<ORG>`). */
   credencialPorOrg: (orgId: string) => string | null
+  /**
+   * Timeout (ms) de TODAS las llamadas al CRM. Si se omite, se toma del
+   * entorno (`CRM_PORT_TIMEOUT_MS`, ver `timeoutCrmPortDeEntorno`) y, si el
+   * entorno tampoco lo define, el default histórico. Un valor explícito aquí
+   * manda: el entorno solo llena el vacío (así las pruebas son
+   * deterministas aunque la máquina defina la variable).
+   */
   timeoutMs?: number
   cacheTtlMs?: number
   fetchImpl?: typeof fetch
@@ -63,6 +70,38 @@ export interface CrmWhatsPowerConfig {
 }
 
 export const TIMEOUT_DEFAULT_MS = 2000
+/**
+ * TAREA 2026-12-05 B: el timeout del CrmPort deja de ser un número fijo.
+ * `CRM_PORT_TIMEOUT_MS` lo configura por entorno (el CRM real medido responde
+ * 0,5-1,7 s con picos que el valor histórico de 2 s cortaba de precio).
+ * Resolución: `config.timeoutMs` (explícito en código, p. ej. pruebas) →
+ * `CRM_PORT_TIMEOUT_MS` → `TIMEOUT_DEFAULT_MS` (igual al histórico: no cambia
+ * el comportamiento de producción sin querer). Un valor inválido (0,
+ * negativo, no numérico) NO aborta el arranque: se ignora, se usa el default
+ * y se avisa en una línea.
+ */
+export const TIMEOUT_ENV_VAR = 'CRM_PORT_TIMEOUT_MS'
+
+/**
+ * Resolución PURA del timeout desde el entorno (visible para pruebas y
+ * doctor). Devuelve el ms a usar y, si la variable era inválida, el aviso de
+ * UNA línea que el constructor emitirá por consola (sin datos personales:
+ * cita la variable y el valor, nada de contactos).
+ */
+export function timeoutCrmPortDeEntorno(env: NodeJS.ProcessEnv = process.env): { ms: number; aviso: string | null } {
+  const crudo = env[TIMEOUT_ENV_VAR]
+  // Vacía o sin definir = «no configurada»: default histórico, sin aviso.
+  if (crudo === undefined || String(crudo).trim() === '') return { ms: TIMEOUT_DEFAULT_MS, aviso: null }
+  const numero = Number(String(crudo).trim())
+  if (!Number.isFinite(numero) || numero <= 0) {
+    return {
+      ms: TIMEOUT_DEFAULT_MS,
+      aviso: `[crmport] ${TIMEOUT_ENV_VAR}="${crudo}" inválida (se esperaba un número de ms > 0): se ignora y se usa el default ${TIMEOUT_DEFAULT_MS} ms`,
+    }
+  }
+  return { ms: numero, aviso: null }
+}
+
 export const CACHE_TTL_DEFAULT_MS = 30_000
 export const CACHE_TTL_MIN_MS = 5_000
 /** El ADR-001 la acota: «caché local de corta vida (TTL ≤ 60 s)». */
@@ -86,7 +125,15 @@ export class CrmWhatsPowerPort implements CrmPort {
   constructor(config: CrmWhatsPowerConfig) {
     this.baseUrl = config.baseUrl.replace(/\/$/, '')
     this.credencialPorOrg = config.credencialPorOrg
-    this.timeoutMs = config.timeoutMs ?? TIMEOUT_DEFAULT_MS
+    if (config.timeoutMs !== undefined) {
+      // Valor explícito del código: manda y el entorno ni se mira (pruebas
+      // deterministas aunque la máquina defina CRM_PORT_TIMEOUT_MS).
+      this.timeoutMs = config.timeoutMs
+    } else {
+      const deEntorno = timeoutCrmPortDeEntorno()
+      this.timeoutMs = deEntorno.ms
+      if (deEntorno.aviso) console.warn(deEntorno.aviso)
+    }
     this.cacheTtlMs = Math.min(CACHE_TTL_MAX_MS, Math.max(CACHE_TTL_MIN_MS, config.cacheTtlMs ?? CACHE_TTL_DEFAULT_MS))
     this.fetchImpl = config.fetchImpl ?? fetch
     this.ahora = config.ahora ?? (() => Date.now())
@@ -95,6 +142,16 @@ export class CrmWhatsPowerPort implements CrmPort {
   /** TTL real de la caché (acotado — visible para pruebas y doctor). */
   get ttlCachéMs(): number {
     return this.cacheTtlMs
+  }
+
+  /**
+   * Timeout real en ms que usa TODAS las llamadas al CRM (visible para
+   * pruebas y doctor). `pedir()` es el único punto de red del adaptador:
+   * consentimiento, supresiones y candados pasan todos por él, así que este
+   * valor aplica a cada llamada que hoy depende de la constante.
+   */
+  get timeoutOperaciónMs(): number {
+    return this.timeoutMs
   }
 
   invalidarCachéContacto(orgId: string, contacto: string, canal = 'whatsapp'): void {
