@@ -9,6 +9,7 @@ import { HttpCrmDaemonDispatcher } from './adapters/dispatcher.ts'
 import { Http2ALockChecker, StandaloneLockChecker } from './safety/lock-checker.ts'
 import { ConsentimientoPorCrmPort, CandadosPorCrmPort, SupresionPorCrmPort } from './crmport/capas-crm.ts'
 import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fabrica.ts'
+import { verificarDespliegue, type DespliegueVerificado } from './crmport/guarda.ts'
 import { LocalSuppressionStore, Http2ASuppressionChecker, CompositeSuppressionChecker } from './safety/suppression.ts'
 import { ConsentStore } from './safety/consent-store.ts'
 import { renderCampaignStudioHtml } from './studio/campaign-studio-html.ts'
@@ -172,6 +173,10 @@ export function createBroadcastServer(options?: {
   /** Ruta del anti-replay durable; ':memory:' para tests. Default: env REPLAY_DB_PATH o <repo>/db/replay-cache.db */
   replayDbPath?: string
 }) {
+  // GUARDA DE DESPLIEGUE / CRM_PORT_MODE (enmienda E-10): matriz de arranque
+  // que falla rápido — una combinación inválida NO construye adaptadores.
+  // Sin DESPLIEGUE el comportamiento es el histórico byte a byte.
+  const despliegueVerificado: DespliegueVerificado = verificarDespliegue()
   const whatsPowerEnabled = options?.whatsPowerEnabled ?? (process.env.WHATSPOWER_ENABLED !== 'false')
   const db = createBroadcastDatabase(options?.dbPath)
   const leadIngester = new WebhookLeadIngester(db)
@@ -492,6 +497,12 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
           service: 'whatspower-ultra',
           uptimeSeconds: Math.floor(process.uptime()),
           timestamp: new Date().toISOString(),
+          // Enmienda E-10: la guarda de DESPLIEGUE / CRM_PORT_MODE corrió al
+          // arrancar (modeVerified) — NO es una sonda de red: el fail-closed
+          // por falta del dueño sigue siendo el fallo explícito del contrato.
+          despliegue: despliegueVerificado.despliegue,
+          crm_port_mode: despliegueVerificado.crmPortMode,
+          mode_verified: despliegueVerificado.modeVerified,
           database: { connected: true, driver: 'node:sqlite' },
           metrics: {
             queue: { pending: queuePending, inFlight: queueInFlight },
@@ -1036,6 +1047,14 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
 
 // Auto-arranque si se ejecuta directamente con Node
 if (process.argv[1]?.includes('server.ts')) {
+  // GUARDA DE DESPLIEGUE / CRM_PORT_MODE (E-10): falla rápido con un mensaje
+  // de una línea — antes de producción, de puertos o de adaptadores.
+  try {
+    verificarDespliegue()
+  } catch (err) {
+    console.error(`[Capa 2B ✋] ${(err as Error).message}`)
+    process.exit(1)
+  }
   // Guard fail-fast de entorno en producción (orden de cierre): sin claves admin, sin
   // secreto de leads o con configuración incompleta de Meta, NO arranca.
   if (process.env.NODE_ENV === 'production') {

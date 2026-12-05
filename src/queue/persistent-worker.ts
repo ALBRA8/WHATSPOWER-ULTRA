@@ -12,9 +12,23 @@
  *                    multi-empresa: una org con 1000 ítems no espera detrás
  *                    de otra con 10).
  *   - `start()`    → bucle por intervalo con guard de solapamiento (un tick
- *                    largo jamás encadena otro encima de sí mismo).
+ *                    largo jamás encadena otro encima de sí mismo). El bucle
+ *                    SIGUE tick-eando con la cola vacía (2026-12-05: verificado
+ *                    con reloj controlado — la cola drenada no apaga el bucle).
  *   - `stop()`     → parada graciosa: deja de programar y espera el tick en
  *                    vuelo (los ítems DISPATCHING terminan su ciclo).
+ *
+ * PACING FUERA DEL TICK (2026-12-05): las esperas de pacing (PACING_DELAY
+ * informado por el engine y el intervalo inter-SENT) ya NO duermen dentro del
+ * tick — un sleep inline bloqueaba a TODAS las demás organizaciones detrás de
+ * la campaña en espera. Ahora se anota `pacingUntil[campana] = reloj + espera`
+ * y el tick pasa a la siguiente organización; la campaña en espera simplemente
+ * no se visita hasta vencer la espera (el engine re-valida el intervalo real
+ * en cada intento, así que acotar la espera jamás evada el pacing). Cada espera
+ * queda ACOTADA a `maxPacingWaitMs` (default 60 s): un retryAfterMs enorme
+ * (cooldown, reloj desfasado) no congela el avance de la campaña por más de
+ * un techo fijo — pasado el techo se re-consulta al engine, que informa el
+ * resto que falta.
  *
  * REGLAS QUE EL WORKER NO ROMPE (heredadas, verificadas en pruebas):
  *   - NO auto-arranca campañas DRAFT (la puesta en marcha es una decisión
@@ -39,6 +53,8 @@ export interface TickSummary {
   cooldownResumed: number
   /** Conteo por resultado de ítem (SENT, UNCERTAIN_DISPATCH, …). */
   itemOutcomes: Record<string, number>
+  /** (2026-12-05) esperas de pacing PROGRAMADAS en este tick (fuera del tick, no bloquean). */
+  pacingWaits: number
   errors: string[]
 }
 
@@ -63,13 +79,23 @@ export interface PersistentWorkerOptions {
    */
   keepProcessAlive?: boolean
   /**
-   * (hallazgo 9) Respeta el PACING entre despachos: tras cada SENT espera
-   * nextPacingDelayMs() y PACING_DELAY se atiende esperando retryAfterMs.
-   * Default FALSE por compatibilidad (pruebas previas); worker-main lo activa.
+   * (hallazgo 9) Respeta el PACING entre despachos: tras cada SENT y ante un
+   * PACING_DELAY la campaña QUEDA EN ESPERA (pacingUntil) — la espera es
+   * fuera del tick y las demás organizaciones siguen avanzando. El engine
+   * re-valida el intervalo real en cada intento. Default FALSE por
+   * compatibilidad (pruebas previas); worker-main lo activa.
    */
   respectPacing?: boolean
-  /** Espera inyectable (pruebas con reloj controlado, sin esperas reales). */
-  sleep?: (ms: number) => Promise<void>
+  /**
+   * (2026-12-05) TECHO de cada espera de pacing, sea PACING_DELAY
+   * (retryAfterMs) o el intervalo inter-SENT. Default 60_000 (60 s); mínimo 0.
+   * Con un retryAfterMs mayor al techo, la campaña reintenta al vencer el
+   * techo y el engine vuelve a informar el resto (el intervalo REAL jamás se
+   * evada: solo se trocea la espera).
+   */
+  maxPacingWaitMs?: number
+  /** Reloj de bookkeeping de pacing (ms). Inyectable (pruebas). Default: Date.now. */
+  nowMs?: () => number
 }
 
 export class PersistentBroadcastWorker {
@@ -87,7 +113,14 @@ export class PersistentBroadcastWorker {
   private stopped = false
   private keepProcessAlive: boolean
   private respectPacing: boolean
-  private sleep: (ms: number) => Promise<void>
+  private maxPacingWaitMs: number
+  private nowMsClock: () => number
+  /**
+   * (2026-12-05) Esperas de pacing por campaña, FUERA del tick: campaignId →
+   * instante (reloj nowMs) en el que la campaña vuelve a ser visitable. Las
+   * entradas de campañas que dejan de ser despachables se podan en cada tick.
+   */
+  private pacingUntil = new Map<string, number>()
 
   constructor(options: PersistentWorkerOptions) {
     this.engine = options.engine
@@ -99,7 +132,27 @@ export class PersistentBroadcastWorker {
     this.logger = options.logger ?? (() => {})
     this.keepProcessAlive = options.keepProcessAlive ?? false
     this.respectPacing = options.respectPacing ?? false
-    this.sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+    this.maxPacingWaitMs = Math.max(0, options.maxPacingWaitMs ?? 60_000)
+    this.nowMsClock = options.nowMs ?? (() => Date.now())
+  }
+
+  /**
+   * Anota una espera de pacing ACOTADA: `min(pedido, maxPacingWaitMs)` desde
+   * AHORA. El engine re-valida el intervalo real en el próximo intento, así
+   * que acotar la espera no evada el pacing — solo evita congelar el avance
+   * de la campaña (y del tick) por esperas desmesuradas.
+   */
+  private registrarEsperaPacing(campaignId: string, pedidoMs: number): void {
+    const espera = Math.max(0, Math.min(pedidoMs, this.maxPacingWaitMs))
+    this.pacingUntil.set(campaignId, this.nowMsClock() + espera)
+    this.logger(`[worker 2B] pacing: campaña ${campaignId} en espera ${espera}ms (pedido ${Math.round(pedidoMs)}ms, techo ${this.maxPacingWaitMs}ms) — fuera del tick, las demás orgs siguen`)
+  }
+
+  /** (observabilidad) ms que la campaña sigue en espera de pacing; 0 si no espera. */
+  pacingWaitMs(campaignId: string): number {
+    const hasta = this.pacingUntil.get(campaignId)
+    if (hasta === undefined) return 0
+    return Math.max(0, hasta - this.nowMsClock())
   }
 
   /** Campañas RUNNING (FIFO por arranque). DRAFT/PAUSED* jamás se consumen aquí. */
@@ -155,75 +208,98 @@ export class PersistentBroadcastWorker {
       quarantinedOrgless: 0,
       cooldownResumed: 0,
       itemOutcomes: {},
+      pacingWaits: 0,
       errors: [],
     }
     this.inFlight = (async () => {
-      try {
-        // 1. Mantenimiento: claims expirados → UNCERTAIN_DISPATCH (resultado
-        //    incierto, JAMÁS reintento a ciegas), cuarentena B4 y — (hallazgo 10)
-        //    reanudación AUTOMÁTICA de campañas pausadas SOLO por cooldown
-        //    DURABLE vencido (nunca pausas manuales ni estados terminales).
-        const resumed = this.engine.resumeCooldownExpiredCampaigns()
-        summary.cooldownResumed = resumed.resumed
-        const reconciled = this.engine.reconcileStaleClaims(this.staleClaimSeconds)
-        const quarantined = this.engine.quarantineOrglessItems()
-        summary.reconciledStaleClaims = reconciled.reconciledCount
-        summary.quarantinedOrgless = quarantined.quarantined
+      // 1. Mantenimiento: claims expirados → UNCERTAIN_DISPATCH (resultado
+      //    incierto, JAMÁS reintento a ciegas), cuarentena B4 y — (hallazgo 10)
+      //    reanudación AUTOMÁTICA de campañas pausadas SOLO por cooldown
+      //    DURABLE vencido (nunca pausas manuales ni estados terminales).
+      const resumed = this.engine.resumeCooldownExpiredCampaigns()
+      summary.cooldownResumed = resumed.resumed
+      const reconciled = this.engine.reconcileStaleClaims(this.staleClaimSeconds)
+      const quarantined = this.engine.quarantineOrglessItems()
+      summary.reconciledStaleClaims = reconciled.reconciledCount
+      summary.quarantinedOrgless = quarantined.quarantined
 
-        // 2. Consumo round-robin por organización.
-        const campaigns = this.interleaveByOrg(this.listDispatchableCampaigns())
-          .slice(0, this.maxCampaignsPerTick)
-
-        for (const campaign of campaigns) {
-          let processedForCampaign = 0
-          // (hallazgo 9) PACING_DELAY informado por el engine se ATIENDE: se
-          // espera retryAfterMs y se reintenta (máx 3 veces por campaña y tick
-          // con guard anti-bucle en relojes congelados de prueba).
-          let pacingRetries = 0
-          for (let i = 0; i < this.itemsPerCampaignPerTick; i++) {
-            let res
-            try {
-              res = await this.engine.processNextItem(campaign.id, this.now())
-            } catch (err) {
-              // Un error inesperado de UNA campaña no detiene al worker ni a
-              // las demás organizaciones (aislamiento de fallos).
-              summary.errors.push(`campaign ${campaign.id}: ${err instanceof Error ? err.message : String(err)}`)
-              break
-            }
-            if (res.status === 'PACING_DELAY' && this.respectPacing) {
-              if (pacingRetries >= 3) break
-              pacingRetries++
-              const waitMs = (res as { retryAfterMs?: number }).retryAfterMs ?? this.engine.throttler.nextPacingDelayMs()
-              summary.itemOutcomes['PACING_DELAY'] = (summary.itemOutcomes['PACING_DELAY'] ?? 0) + 1
-              await this.sleep(Math.max(0, waitMs))
-              i-- // el reintento del ítem en pacing NO consume el cupo de ítems
-              continue
-            }
-            if (!res.processed) break // cola drenada, pausada, completada o en vuelo
-            processedForCampaign++
-            summary.itemOutcomes[res.status ?? 'UNKNOWN'] = (summary.itemOutcomes[res.status ?? 'UNKNOWN'] ?? 0) + 1
-            // (hallazgo 9) tras un despacho SENT se respeta el INTERVALO de pacing
-            // configurado (jitter min..max) antes del siguiente ítem.
-            if (this.respectPacing && res.status === 'SENT') {
-              await this.sleep(this.engine.throttler.nextPacingDelayMs())
-            }
-            // Una campaña pausada/enfriada a mitad de tick deja de consumirse.
-            if (res.status && res.status.startsWith('PAUSED')) break
-          }
-          if (processedForCampaign > 0) {
-            summary.campaignsVisited.push({ campaignId: campaign.id, organizationId: campaign.organizationId, itemsProcessed: processedForCampaign })
-          }
-        }
-
-        summary.durationMs = Date.now() - startedAt
-        const outcomeLine = Object.entries(summary.itemOutcomes).map(([k, v]) => `${k}=${v}`).join(' ') || 'sin ítems'
-        this.logger(`[worker 2B] tick=${summary.tickAt} campañas=${summary.campaignsVisited.length} reconciliados=${summary.reconciledStaleClaims} cuarentena=${summary.quarantinedOrgless} ${outcomeLine}${summary.errors.length ? ` errores=${summary.errors.length}` : ''}`)
-        return summary
-      } finally {
-        this.inFlight = null
+      // 2. Consumo round-robin por organización. (2026-12-05) Las campañas
+      //    EN ESPERA de pacing se apartan ANTES del reparto de cupos: no
+      //    consumen cupo ni bloquean a las demás organizaciones — la espera
+      //    vive fuera del tick. Las entradas de campañas que ya no son
+      //    despachables (pausadas, completadas, borradas) se PODAN.
+      const despachables = this.listDispatchableCampaigns()
+      const vivas = new Set(despachables.map((c) => c.id))
+      // Borrar del Map mientras se itera es seguro en JS (las entradas aún no
+      // visitadas se saltan); no hace falta copiar las claves.
+      for (const id of this.pacingUntil.keys()) {
+        if (!vivas.has(id)) this.pacingUntil.delete(id)
       }
+      const reloj = this.nowMsClock()
+      const campaigns = this.interleaveByOrg(despachables)
+        .filter((c) => (this.pacingUntil.get(c.id) ?? 0) <= reloj)
+        .slice(0, this.maxCampaignsPerTick)
+
+      for (const campaign of campaigns) {
+        let processedForCampaign = 0
+        for (let i = 0; i < this.itemsPerCampaignPerTick; i++) {
+          let res
+          try {
+            res = await this.engine.processNextItem(campaign.id, this.now())
+          } catch (err) {
+            // Un error inesperado de UNA campaña no detiene al worker ni a
+            // las demás organizaciones (aislamiento de fallos).
+            summary.errors.push(`campaign ${campaign.id}: ${err instanceof Error ? err.message : String(err)}`)
+            break
+          }
+          if (res.status === 'PACING_DELAY' && this.respectPacing) {
+            // (2026-12-05) la espera sale del TICK: se anota la campaña
+            // (ACOTADA a maxPacingWaitMs) y se atiende la siguiente — una
+            // org en pacing jamás congela a las demás. El claim del ítem ya
+            // lo libera el engine al informar PACING_DELAY.
+            const pedido = (res as { retryAfterMs?: number }).retryAfterMs ?? this.engine.throttler.nextPacingDelayMs()
+            this.registrarEsperaPacing(campaign.id, pedido)
+            summary.itemOutcomes['PACING_DELAY'] = (summary.itemOutcomes['PACING_DELAY'] ?? 0) + 1
+            summary.pacingWaits++
+            break
+          }
+          if (!res.processed) break // cola drenada, pausada, completada o en vuelo
+          processedForCampaign++
+          summary.itemOutcomes[res.status ?? 'UNKNOWN'] = (summary.itemOutcomes[res.status ?? 'UNKNOWN'] ?? 0) + 1
+          // (hallazgo 9) tras un despacho SENT se respeta el INTERVALO de
+          // pacing configurado antes del siguiente ítem — (2026-12-05) como
+          // ESPERA programada fuera del tick: la campaña se deja de visitar
+          // en este tick y las demás organizaciones avanzan sin esperar.
+          if (this.respectPacing && res.status === 'SENT') {
+            this.registrarEsperaPacing(campaign.id, this.engine.throttler.nextPacingDelayMs())
+            summary.pacingWaits++
+            break
+          }
+          // Una campaña pausada/enfriada a mitad de tick deja de consumirse.
+          if (res.status && res.status.startsWith('PAUSED')) break
+        }
+        if (processedForCampaign > 0) {
+          summary.campaignsVisited.push({ campaignId: campaign.id, organizationId: campaign.organizationId, itemsProcessed: processedForCampaign })
+        }
+      }
+
+      summary.durationMs = Date.now() - startedAt
+      const outcomeLine = Object.entries(summary.itemOutcomes).map(([k, v]) => `${k}=${v}`).join(' ') || 'sin ítems'
+      this.logger(`[worker 2B] tick=${summary.tickAt} campañas=${summary.campaignsVisited.length} reconciliados=${summary.reconciledStaleClaims} cuarentena=${summary.quarantinedOrgless} esperas=${summary.pacingWaits} ${outcomeLine}${summary.errors.length ? ` errores=${summary.errors.length}` : ''}`)
+      return summary
     })()
-    return this.inFlight
+    const tick = this.inFlight
+    // (2026-12-05) El guard de solapamiento se libera CUANDO EL PROMISE SE
+    // ASIENTA, no dentro del cuerpo: en un tick SÍNCRONO (cola vacía, sin un
+    // solo await) el patrón anterior (`try/finally` dentro de la IIFE) ponía
+    // inFlight=null ANTES de la asignación externa, el promise YA RESUELTO
+    // quedaba PEGADO en el guard y el bucle dejaba de tick-ear para siempre
+    // tras vaciar la cola — exactamente lo que reproduce TE-01.
+    void tick.then(
+      () => { if (this.inFlight === tick) this.inFlight = null },
+      () => { if (this.inFlight === tick) this.inFlight = null }
+    )
+    return tick
   }
 
   /**

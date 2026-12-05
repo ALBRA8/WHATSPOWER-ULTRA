@@ -35,10 +35,22 @@ import { LocalSuppressionStore, Http2ASuppressionChecker, CompositeSuppressionCh
 import { ConsentStore } from './safety/consent-store.ts'
 import { ConsentimientoPorCrmPort, CandadosPorCrmPort, SupresionPorCrmPort } from './crmport/capas-crm.ts'
 import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fabrica.ts'
+import { verificarDespliegue } from './crmport/guarda.ts'
 import { productionConfigProblems } from './security.ts'
 
 // Carga el .env del repo si existe (mismo patrón que Capa 2A/3).
 try { process.loadEnvFile() } catch { /* sin .env: se usa el entorno del proceso */ }
+
+// GUARDA DE DESPLIEGUE / CRM_PORT_MODE (enmienda E-10): matriz de arranque
+// que falla rápido — una combinación inválida (DESPLEGUE × CRM_PORT_MODE ×
+// URL del dueño) NO arranca el worker. Sin DESPLIEGUE el comportamiento es
+// el histórico byte a byte. Va PRIMERO, antes de cualquier otro guard.
+try {
+  verificarDespliegue()
+} catch (err) {
+  console.error(`[worker 2B ✋] ${(err as Error).message}`)
+  process.exit(1)
+}
 
 const isProduction = process.env.NODE_ENV === 'production'
 
@@ -134,8 +146,13 @@ const worker = new PersistentBroadcastWorker({
   // podía terminar inmediatamente tras arrancar (timer unref + sin otros refs).
   keepProcessAlive: true,
   // (hallazgo 9) el worker respeta el pacing entre despachos (interrumpible
-  // SOLO para laboratorio con WORKER_DISABLE_PACING=1).
+  // SOLO para laboratorio con WORKER_DISABLE_PACING=1). (2026-12-05) las
+  // esperas de pacing viven FUERA del tick y quedan ACOTADAS a
+  // WORKER_MAX_PACING_WAIT_MS (default 60 s): el engine re-valida el intervalo
+  // real en cada intento, así que el techo solo trocea la espera — jamás la
+  // evada.
   respectPacing: process.env.WORKER_DISABLE_PACING !== '1',
+  maxPacingWaitMs: Number(process.env.WORKER_MAX_PACING_WAIT_MS || 60_000),
 })
 
 console.log(`[worker 2B] proceso persistente ULTRA iniciado (transporte=${useMetaCloud ? 'meta_cloud POR ORGANIZACIÓN' : 'crm_daemon'}, db=${process.env.BROADCAST_DB_PATH || '<repo>/db/broadcast.db'})`)
