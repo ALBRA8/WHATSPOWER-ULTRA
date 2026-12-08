@@ -15,9 +15,37 @@ export function createBroadcastDatabase(dbPath?: string): DatabaseSync {
 
   // (tercera reparación) WAL para concurrencia REAL multi-worker/réplica sobre el
   // mismo archivo (workers concurrentes + recuperación sin bloqueos de escritura).
-  // (reauditoría ciclo 2) busy_timeout: WAL alone no evita SQLITE_BUSY en la
-  // primera colisión de escrituras entre server y worker que comparten db/.
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`)
+  //
+  // ORDEN IMPORTANTE (2026-12-08): `busy_timeout` va PRIMERO. Es lo que hace que
+  // SQLite ESPERE cuando otro proceso tiene el archivo; `journal_mode=WAL` necesita
+  // bloqueo exclusivo, así que si va antes (como estaba) y server y worker arrancan
+  // a la vez, el segundo muere con SQLITE_BUSY «database is locked» ANTES de
+  // llegar a aplicar la espera. Síntoma real: el worker de 2B moría al arrancar y
+  // las campañas quedaban en PENDING sin que el arranque lo dijera.
+  const BUSY_TIMEOUT_MS = 5000
+  const aplicarEspera = () => db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS};`)
+  aplicarEspera()
+
+  // El cambio a WAL puede coincidir con una escritura de otro proceso: se
+  // reintenta con espera creciente (WAL es idempotente). `node:sqlite` es
+  // síncrono, así que la espera entre intentos es una pausa corta.
+  const dormirSync = (ms: number) => {
+    const fin = Date.now() + ms
+    while (Date.now() < fin) {
+      /* pausa breve: solo ocurre al abrir la BD, no en el bucle */
+    }
+  }
+  for (let intento = 1; ; intento++) {
+    try {
+      db.exec('PRAGMA journal_mode=WAL;')
+      break
+    } catch (err) {
+      if (intento >= 5) throw err
+      aplicarEspera()
+      dormirSync(100 * intento)
+    }
+  }
+  db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS};`)
 
   // Esquema SQLite privado de Capa 2B
   db.exec(`
