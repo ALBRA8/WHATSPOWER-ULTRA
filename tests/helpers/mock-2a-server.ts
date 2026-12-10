@@ -18,9 +18,30 @@ export async function ensureAgentic2AServer(
   try {
     const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(300) })
     if (res.ok) {
+      // 2026-12-10 — Antes se REUTILIZABA cualquier 2A que contestara en el
+      // puerto, sin comprobar su secreto: si el ecosistema estaba levantado
+      // (con el secreto que genera el lanzador), estas pruebas fallaban por
+      // 401 y el mensaje no decía por qué. Ahora se comprueba que el servidor
+      // ajeno acepta NUESTRO secreto; si no, se falla en voz alta en vez de
+      // reutilizarlo a ciegas.
+      const sonda = await fetch(`http://127.0.0.1:${port}/api/internal/suppression/probe-secreto`, {
+        headers: { Authorization: `Bearer ${secret}`, 'X-Org-Id': 'org_test' },
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => null)
+      if (sonda?.status === 401) {
+        throw new Error(
+          `Hay un servidor 2A AJENO en el puerto ${port}: contesta a /api/health pero no acepta el secreto de la prueba. ` +
+            `Estas pruebas necesitan arrancar su propio 2A: detén el ecosistema (en el repo del CRM: pnpm ecosistema:stop, o DETENER_ECOSISTEMA.bat) ` +
+            `o libera el puerto ${port} antes de correrlas.`
+        )
+      }
       return { close: async () => {} }
     }
-  } catch {}
+  } catch (err) {
+    // Un fallo de la sonda por red significa que el puerto está libre: se sigue
+    // y se arranca el servidor de la prueba. El error de secreto SÍ se propaga.
+    if (err instanceof Error && err.message.includes('AJENO')) throw err
+  }
 
   const suppressedSet = new Set<string>()
   const server: Server = createServer((req, res) => {
