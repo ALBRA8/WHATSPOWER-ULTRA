@@ -31,9 +31,25 @@ const ORG = 'org_timeout'
 function fetchQueCuelga(): typeof fetch {
   return ((url: unknown, init?: { signal?: AbortSignal }) =>
     new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener('abort', () =>
-        reject(new Error(`simulado: abort a ${String(url).slice(-40)}`))
+      // 2026-12-10 — Node 22: los temporizadores de `AbortSignal.timeout` NO
+      // mantienen vivo el bucle de eventos. Con la petición colgada y nada más
+      // pendiente, el runner cancelaba T-PORT-TO02/03/04 con «Promise resolution
+      // is still pending but the event loop has already resolved» y la suite
+      // salía con 1. Este intervalo CON ref es solo un ancla: mantiene el bucle
+      // vivo mientras dura la petición y se limpia al abortar. No cambia lo que
+      // se verifica (el adaptador debe cortar por su propio timeout).
+      const ancla = setInterval(() => {}, 1000)
+      const limpiar = () => clearInterval(ancla)
+      init?.signal?.addEventListener(
+        'abort',
+        () => {
+          limpiar()
+          reject(new Error(`simulado: abort a ${String(url).slice(-40)}`))
+        },
+        { once: true }
       )
+      // Red de seguridad: si nadie aborta, el ancla no queda viva para siempre.
+      setTimeout(limpiar, 60_000).unref?.()
     })) as unknown as typeof fetch
 }
 

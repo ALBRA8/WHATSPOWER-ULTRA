@@ -8,13 +8,22 @@ on:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # El repo declara `>=22.12.0` (y .nvmrc 22.14.0): la suite tiene que
+        # pasar en el mínimo soportado y en la versión de desarrollo. Node 22
+        # no mantiene vivo el bucle con `AbortSignal.timeout`, y eso destapó una
+        # prueba que se cancelaba; con la matriz no puede volver a pasar.
+        node: [22, 24]
+    name: Node ${{ matrix.node }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       - name: Instalar dependencias
         run: npm ci
       - name: TypeScript & Static Check (fail-fast)
